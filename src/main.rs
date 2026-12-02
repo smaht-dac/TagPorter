@@ -41,8 +41,9 @@ struct Cli {
     #[arg(long, value_enum, default_value = "skip")]
     on_conflict: ConflictMode,
 
-    /// Behavior when an aligned read's SEQ length differs from its source read,
-    /// which would make base-modification tags (MM/ML/MN) point at the wrong bases
+    /// Behavior when a primary alignment's SEQ length differs from its source read,
+    /// which would make base-modification tags (MM/ML/MN) point at the wrong bases.
+    /// Secondary/supplementary alignments always just drop MM/ML/MN in that case
     #[arg(long, value_enum, default_value = "skip")]
     on_length_mismatch: LengthMismatchMode,
 
@@ -188,7 +189,7 @@ fn main() -> Result<()> {
     }
     if stats.reads_length_mismatch > 0 {
         log::warn!(
-            "  {} read(s) ({:.1}%) had base-modification tags dropped: SEQ length differs from the source ({} explained by hard clipping)",
+            "  {} primary alignment(s) ({:.1}%) had base-modification tags dropped: SEQ length differs from the source ({} explained by hard clipping)",
             stats.reads_length_mismatch,
             stats.reads_length_mismatch as f64 / stats.total_aligned as f64 * 100.0,
             stats.reads_length_mismatch_hard_clipped
@@ -196,8 +197,14 @@ fn main() -> Result<()> {
     }
     if stats.reads_secondary_supplementary > 0 {
         log::info!(
-            "  {} secondary/supplementary alignment(s) written without tags",
+            "  {} of the aligned records were secondary/supplementary alignments (tagged like primaries)",
             stats.reads_secondary_supplementary
+        );
+    }
+    if stats.secondary_supplementary_mod_tags_dropped > 0 {
+        log::warn!(
+            "  {} secondary/supplementary alignment(s) had MM/ML/MN dropped: SEQ is clipped or missing (soft-clip supplementary alignments, e.g. minimap2 -Y, to keep them)",
+            stats.secondary_supplementary_mod_tags_dropped
         );
     }
 

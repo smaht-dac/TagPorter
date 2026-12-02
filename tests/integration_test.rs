@@ -225,15 +225,8 @@ fn test_conflict_skip_preserves_existing() {
         "read1 matched but its only tag was conflict-skipped"
     );
     assert_eq!(stats.reads_unmatched, 0);
-    // The four outcome buckets must partition total_aligned exactly (#5).
-    assert_eq!(
-        stats.reads_tagged
-            + stats.reads_unmatched
-            + stats.reads_matched_no_new_tags
-            + stats.reads_secondary_supplementary,
-        stats.total_aligned,
-        "outcome buckets must sum to total_aligned"
-    );
+    // The three outcome buckets must partition total_aligned exactly (#5).
+    assert_buckets_partition(&stats);
 
     let records = read_all(&mut reader);
     match records[0].aux(b"MM").unwrap() {
@@ -390,6 +383,26 @@ fn mm_string(rec: &bam::record::Record) -> String {
     }
 }
 
+fn rg_string(rec: &bam::record::Record) -> String {
+    match rec.aux(b"RG").unwrap() {
+        Aux::String(s) => s.to_string(),
+        other => panic!("expected String RG, got {other:?}"),
+    }
+}
+
+/// MN as an integer, whichever integer type htslib stored it with.
+fn mn_value(rec: &bam::record::Record) -> i64 {
+    match rec.aux(b"MN").unwrap() {
+        Aux::I8(v) => v as i64,
+        Aux::U8(v) => v as i64,
+        Aux::I16(v) => v as i64,
+        Aux::U16(v) => v as i64,
+        Aux::I32(v) => v as i64,
+        Aux::U32(v) => v as i64,
+        other => panic!("MN: expected integer, got {other:?}"),
+    }
+}
+
 /// Regression test for read-name collision across mates. R1 and R2 of a pair
 /// share a QNAME but carry different tags; each aligned mate must receive its own
 /// tag, not the other's. Before the fix the DB keyed on QNAME alone, so the
@@ -457,74 +470,6 @@ fn test_paired_end_mates_get_distinct_tags() {
     let records = read_all(&mut reader);
     assert_eq!(mm_string(&records[0]), "C+m,0;", "first mate must keep its own MM");
     assert_eq!(mm_string(&records[1]), "C+m,5;", "second mate must keep its own MM");
-}
-
-/// Secondary/supplementary alignments share the primary's QNAME. Per the chosen
-/// policy they are written through unchanged (no tags) and reported separately;
-/// only the primary alignment receives the transferred tags.
-#[test]
-fn test_secondary_alignment_written_without_tags() {
-    use rust_htslib::bam::record::{Cigar, CigarString};
-    let tmp = TempDir::new().unwrap();
-    let header = single_contig_header(100_000);
-    let qual = [30u8; 8];
-
-    // read1 exists in source.bam (flag 4, unpaired) with MM/ML.
-    let aligned_path = tmp.path().join("aln.bam");
-    {
-        let cigar = CigarString(vec![Cigar::Match(8)]);
-        let mut w = bam::Writer::from_path(&aligned_path, &header, bam::Format::Bam).unwrap();
-        let mut primary = bam::record::Record::new();
-        primary.set(b"read1", Some(&cigar), b"ACGTACGT", &qual);
-        primary.set_flags(0);
-        primary.set_tid(0);
-        primary.set_pos(100);
-        let mut secondary = bam::record::Record::new();
-        secondary.set(b"read1", Some(&cigar), b"ACGTACGT", &qual);
-        secondary.set_flags(0x100); // secondary
-        secondary.set_tid(0);
-        secondary.set_pos(500);
-        w.write(&primary).unwrap();
-        w.write(&secondary).unwrap();
-    }
-
-    let db_path = tmp.path().join("_sled_db");
-    let output_path = tmp.path().join("out.bam");
-    collect_tags(
-        &[fixture("source.bam")],
-        &db_path,
-        1,
-        &["MM".to_string(), "ML".to_string()],
-        128,
-        None,
-    )
-    .unwrap();
-    let stats = write_new_bam(
-        &db_path,
-        1,
-        aligned_path,
-        &output_path,
-        true,
-        IndexFormat::Bai,
-        ConflictMode::Skip,
-        LengthMismatchMode::Skip,
-        128,
-        None,
-    )
-    .unwrap();
-
-    assert_eq!(stats.total_aligned, 2);
-    assert_eq!(stats.reads_tagged, 1, "only the primary is tag-eligible");
-    assert_eq!(stats.reads_secondary_supplementary, 1);
-
-    let mut reader = bam::Reader::from_path(&output_path).unwrap();
-    let records = read_all(&mut reader);
-    assert_eq!(records.len(), 2, "secondary alignment must still be written");
-    assert!(records[0].aux(b"MM").is_ok(), "primary read1 should be tagged");
-    assert!(
-        records[1].aux(b"MM").is_err(),
-        "secondary read1 must not be tagged"
-    );
 }
 
 /// Regression test: writing the output over the aligned input must be refused
@@ -596,29 +541,37 @@ fn write_source_read(path: &Path, seq: &[u8], tags: Vec<(&[u8; 2], Aux)>) {
     w.write(&rec).unwrap();
 }
 
-/// Write an aligned BAM holding one primary alignment of `read1`.
-fn write_aligned_read(path: &Path, flags: u16, cigar: Vec<bam::record::Cigar>, seq: &[u8]) {
+/// Write an aligned BAM holding alignments of `read1`, one per `(flags, cigar, seq)`
+/// entry, at increasing positions. An empty `seq` is written as SEQ `*`.
+fn write_aligned_reads(path: &Path, alignments: &[(u16, Vec<bam::record::Cigar>, &[u8])]) {
     let header = single_contig_header(100_000);
     let mut w = bam::Writer::from_path(path, &header, bam::Format::Bam).unwrap();
-    let mut rec = bam::record::Record::new();
-    rec.set(
-        b"read1",
-        Some(&bam::record::CigarString(cigar)),
-        seq,
-        &vec![30u8; seq.len()],
-    );
-    rec.set_flags(flags);
-    rec.set_tid(0);
-    rec.set_pos(100);
-    w.write(&rec).unwrap();
+    for (i, (flags, cigar, seq)) in alignments.iter().enumerate() {
+        let mut rec = bam::record::Record::new();
+        rec.set(
+            b"read1",
+            Some(&bam::record::CigarString(cigar.clone())),
+            seq,
+            &vec![30u8; seq.len()],
+        );
+        rec.set_flags(*flags);
+        rec.set_tid(0);
+        rec.set_pos(100 + 1000 * i as i64);
+        w.write(&rec).unwrap();
+    }
 }
 
-/// Transfer `tags` from tmp/src.bam to tmp/aln.bam and return the output record.
-fn transfer_one(
+/// Write an aligned BAM holding one alignment of `read1`.
+fn write_aligned_read(path: &Path, flags: u16, cigar: Vec<bam::record::Cigar>, seq: &[u8]) {
+    write_aligned_reads(path, &[(flags, cigar, seq)]);
+}
+
+/// Transfer `tags` from tmp/src.bam to tmp/aln.bam and return the output records.
+fn transfer_all(
     tmp: &TempDir,
     tags: &[&str],
     on_length_mismatch: LengthMismatchMode,
-) -> anyhow::Result<(bam::record::Record, TransferStats)> {
+) -> anyhow::Result<(Vec<bam::record::Record>, TransferStats)> {
     let db_path = tmp.path().join("_sled_db");
     let output_path = tmp.path().join("out.bam");
     let tags_owned: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
@@ -636,7 +589,16 @@ fn transfer_one(
         None,
     )?;
     let mut reader = bam::Reader::from_path(&output_path)?;
-    let mut records = read_all(&mut reader);
+    Ok((read_all(&mut reader), stats))
+}
+
+/// Like `transfer_all`, for an aligned BAM holding a single record.
+fn transfer_one(
+    tmp: &TempDir,
+    tags: &[&str],
+    on_length_mismatch: LengthMismatchMode,
+) -> anyhow::Result<(bam::record::Record, TransferStats)> {
+    let (mut records, stats) = transfer_all(tmp, tags, on_length_mismatch)?;
     assert_eq!(records.len(), 1, "the read itself must always be written");
     Ok((records.remove(0), stats))
 }
@@ -667,10 +629,7 @@ fn assert_no_mod_tags(rec: &bam::record::Record) {
 
 fn assert_buckets_partition(stats: &TransferStats) {
     assert_eq!(
-        stats.reads_tagged
-            + stats.reads_unmatched
-            + stats.reads_matched_no_new_tags
-            + stats.reads_secondary_supplementary,
+        stats.reads_tagged + stats.reads_unmatched + stats.reads_matched_no_new_tags,
         stats.total_aligned,
         "outcome buckets must sum to total_aligned"
     );
@@ -774,16 +733,7 @@ fn test_equal_length_reverse_strand_transfers_mod_tags_and_mn() {
 
     let (rec, stats) = transfer_one(&tmp, &["MM", "ML", "MN"], LengthMismatchMode::Skip).unwrap();
     assert_eq!(mm_string(&rec), "C+m,0;");
-    let mn = match rec.aux(b"MN").unwrap() {
-        Aux::I8(v) => v as i64,
-        Aux::U8(v) => v as i64,
-        Aux::I16(v) => v as i64,
-        Aux::U16(v) => v as i64,
-        Aux::I32(v) => v as i64,
-        Aux::U32(v) => v as i64,
-        other => panic!("MN: expected integer, got {other:?}"),
-    };
-    assert_eq!(mn, 8);
+    assert_eq!(mn_value(&rec), 8);
     assert_eq!(stats.reads_length_mismatch, 0);
     assert_eq!(stats.reads_tagged, 1);
 }
@@ -801,5 +751,121 @@ fn test_inconsistent_source_mn_drops_mod_tags() {
     assert_no_mod_tags(&rec);
     assert_eq!(stats.reads_length_mismatch, 1);
     assert_eq!(stats.reads_length_mismatch_hard_clipped, 0);
+    assert_buckets_partition(&stats);
+}
+
+// ── secondary/supplementary alignments ───────────────────────────────────────
+
+/// Under minimap2 -Y a supplementary alignment is soft-clipped and keeps the full
+/// SEQ, so the source MM/ML/MN are valid on it unchanged and must be transferred
+/// like on the primary (as methylink does). Here it is on the reverse strand too.
+#[test]
+fn test_soft_clipped_supplementary_receives_tags() {
+    use rust_htslib::bam::record::Cigar;
+    let tmp = TempDir::new().unwrap();
+    methylated_source(&tmp, 8, None);
+    write_aligned_reads(
+        &tmp.path().join("aln.bam"),
+        &[
+            (0, vec![Cigar::Match(8)], b"ACGTACGT"),
+            // ACGTACGT is its own reverse complement.
+            (0x800 | 0x10, vec![Cigar::SoftClip(2), Cigar::Match(6)], b"ACGTACGT"),
+        ],
+    );
+
+    let (records, stats) =
+        transfer_all(&tmp, &["MM", "ML", "MN"], LengthMismatchMode::Skip).unwrap();
+    assert_eq!(records.len(), 2);
+    for rec in &records {
+        assert_eq!(mm_string(rec), "C+m,0;");
+        assert!(rec.aux(b"ML").is_ok(), "ML must be transferred");
+        assert_eq!(mn_value(rec), 8);
+    }
+    assert_eq!(stats.reads_tagged, 2, "primary and supplementary are both tagged");
+    assert_eq!(stats.reads_secondary_supplementary, 1);
+    assert_eq!(stats.reads_length_mismatch, 0);
+    assert_eq!(stats.secondary_supplementary_mod_tags_dropped, 0);
+    assert_buckets_partition(&stats);
+}
+
+/// A hard-clipped supplementary (minimap2's default without -Y) is shorter than
+/// its source read, so its MM/ML/MN would point at the wrong bases and are
+/// dropped. Other tags (RG) still transfer, and the drop is counted apart from
+/// primary length mismatches.
+#[test]
+fn test_hard_clipped_supplementary_drops_mod_tags_keeps_others() {
+    use rust_htslib::bam::record::Cigar;
+    let tmp = TempDir::new().unwrap();
+    methylated_source(&tmp, 8, Some("grp1"));
+    write_aligned_reads(
+        &tmp.path().join("aln.bam"),
+        &[
+            (0, vec![Cigar::SoftClip(2), Cigar::Match(6)], b"ACGTACGT"),
+            (0x800, vec![Cigar::HardClip(2), Cigar::Match(6)], b"GTACGT"),
+        ],
+    );
+
+    let (records, stats) =
+        transfer_all(&tmp, &["MM", "ML", "MN", "RG"], LengthMismatchMode::Skip).unwrap();
+    assert_eq!(mm_string(&records[0]), "C+m,0;", "primary keeps its MM");
+    assert_no_mod_tags(&records[1]);
+    assert_eq!(rg_string(&records[1]), "grp1", "supplementary still gets RG");
+    assert_eq!(stats.reads_tagged, 2);
+    assert_eq!(stats.secondary_supplementary_mod_tags_dropped, 1);
+    assert_eq!(stats.reads_length_mismatch, 0, "counts primary alignments only");
+    assert_buckets_partition(&stats);
+}
+
+/// --on-length-mismatch=error guards primary alignments only: a hard-clipped
+/// supplementary is normal aligner output and must not abort the run.
+#[test]
+fn test_non_primary_mismatch_does_not_abort_in_error_mode() {
+    use rust_htslib::bam::record::Cigar;
+    let tmp = TempDir::new().unwrap();
+    methylated_source(&tmp, 8, None);
+    write_aligned_reads(
+        &tmp.path().join("aln.bam"),
+        &[
+            (0, vec![Cigar::Match(8)], b"ACGTACGT"),
+            (0x800, vec![Cigar::HardClip(2), Cigar::Match(6)], b"GTACGT"),
+        ],
+    );
+
+    let (records, stats) = transfer_all(&tmp, &["MM", "ML", "MN"], LengthMismatchMode::Error)
+        .expect("a hard-clipped supplementary must not abort in error mode");
+    assert_eq!(mm_string(&records[0]), "C+m,0;");
+    assert_eq!(mn_value(&records[0]), 8);
+    assert_no_mod_tags(&records[1]);
+    assert_eq!(stats.reads_tagged, 1);
+    assert_eq!(stats.reads_matched_no_new_tags, 1, "only mod tags were requested");
+    assert_eq!(stats.secondary_supplementary_mod_tags_dropped, 1);
+    assert_buckets_partition(&stats);
+}
+
+/// A secondary alignment written with SEQ `*` (minimap2's default unless
+/// --secondary-seq) has no sequence for MM positions to index into: it gets RG
+/// but no MM/ML/MN.
+#[test]
+fn test_secondary_without_seq_drops_mod_tags() {
+    use rust_htslib::bam::record::Cigar;
+    let tmp = TempDir::new().unwrap();
+    methylated_source(&tmp, 8, Some("grp1"));
+    write_aligned_reads(
+        &tmp.path().join("aln.bam"),
+        &[
+            (0, vec![Cigar::Match(8)], b"ACGTACGT"),
+            (0x100, vec![Cigar::Match(8)], b""),
+        ],
+    );
+
+    let (records, stats) =
+        transfer_all(&tmp, &["MM", "ML", "MN", "RG"], LengthMismatchMode::Skip).unwrap();
+    assert_eq!(records[1].seq_len(), 0, "fixture: secondary must have SEQ *");
+    assert_eq!(mm_string(&records[0]), "C+m,0;");
+    assert_no_mod_tags(&records[1]);
+    assert_eq!(rg_string(&records[1]), "grp1");
+    assert_eq!(stats.reads_tagged, 2);
+    assert_eq!(stats.reads_secondary_supplementary, 1);
+    assert_eq!(stats.secondary_supplementary_mod_tags_dropped, 1);
     assert_buckets_partition(&stats);
 }

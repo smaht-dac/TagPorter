@@ -75,30 +75,36 @@ pub enum LengthMismatchMode {
 }
 
 /// Counts reported after a completed tag-transfer run. For a completed run the
-/// four outcome buckets partition `total_aligned` exactly:
-/// `reads_tagged + reads_unmatched + reads_matched_no_new_tags
-/// + reads_secondary_supplementary == total_aligned`.
-/// `tags_skipped_conflict` and the `reads_length_mismatch*` counters are extra
-/// detail, not buckets of their own.
+/// three outcome buckets partition `total_aligned` (every alignment: primary,
+/// secondary and supplementary) exactly:
+/// `reads_tagged + reads_unmatched + reads_matched_no_new_tags == total_aligned`.
+/// `tags_skipped_conflict`, `reads_secondary_supplementary` and the
+/// length-mismatch counters are extra detail, not buckets of their own.
 #[derive(Debug)]
 pub struct TransferStats {
     pub total_aligned: u64,
-    /// Primary reads that received at least one new tag.
+    /// Alignments that received at least one new tag.
     pub reads_tagged: u64,
-    /// Primary reads with no matching source record in the DB.
+    /// Alignments with no matching source record in the DB.
     pub reads_unmatched: u64,
     /// Individual tags skipped because they already existed (`--on-conflict=skip`).
     pub tags_skipped_conflict: u64,
-    /// Primary reads matched in the DB but which received no new tag (every
+    /// Alignments matched in the DB but which received no new tag (every
     /// candidate tag already existed, or was dropped for a length mismatch).
     pub reads_matched_no_new_tags: u64,
-    /// Secondary/supplementary alignments written unchanged (never tag-eligible).
+    /// Secondary/supplementary alignments processed (already counted in the
+    /// buckets above; they are tagged like primary alignments).
     pub reads_secondary_supplementary: u64,
-    /// Primary reads whose base-modification tags were dropped because the
+    /// Primary alignments whose base-modification tags were dropped because the
     /// aligned SEQ length differs from the source's (or the source's MN does).
+    /// `--on-length-mismatch=error` applies to these only.
     pub reads_length_mismatch: u64,
     /// Subset of `reads_length_mismatch` fully explained by hard clipping.
     pub reads_length_mismatch_hard_clipped: u64,
+    /// Secondary/supplementary alignments whose base-modification tags were
+    /// dropped for the same reason (a hard-clipped supplementary, or a secondary
+    /// with SEQ `*`). Never an error: their other tags are still transferred.
+    pub secondary_supplementary_mod_tags_dropped: u64,
 }
 
 // ── public functions ──────────────────────────────────────────────────────────
@@ -304,21 +310,20 @@ pub fn write_new_bam(
         reads_secondary_supplementary: 0,
         reads_length_mismatch: 0,
         reads_length_mismatch_hard_clipped: 0,
+        secondary_supplementary_mod_tags_dropped: 0,
     };
 
     for result in reader.records() {
         let mut record = result.context("reading aligned record")?;
         stats.total_aligned += 1;
 
-        // Tags are transferred only to primary alignments; secondary/supplementary
-        // records share the read name but carry clipped/reverse sequence. Write
-        // them through unchanged.
-        if record.is_secondary() || record.is_supplementary() {
+        // Secondary/supplementary alignments share the primary's QNAME and are
+        // tagged the same way. Whether they keep the base-modification tags is
+        // decided by the SEQ-length check below, not by their flags: a soft-clipped
+        // supplementary (minimap2 -Y) carries the full SEQ, so MM/ML stay valid.
+        let is_primary = !(record.is_secondary() || record.is_supplementary());
+        if !is_primary {
             stats.reads_secondary_supplementary += 1;
-            writer
-                .write(&record)
-                .context("writing record to output file")?;
-            continue;
         }
 
         if let Some(bytes) = db
@@ -341,47 +346,63 @@ pub fn write_new_bam(
                     .map_or(true, |mn| mn == source_len as i64);
 
                 if aligned_len != source_len || !source_mn_ok {
-                    let hard_clipped: usize = record
-                        .cigar()
-                        .iter()
-                        .map(|op| match op {
-                            Cigar::HardClip(n) => *n as usize,
-                            _ => 0,
-                        })
-                        .sum();
-                    let explained_by_clipping =
-                        source_mn_ok && hard_clipped > 0 && aligned_len + hard_clipped == source_len;
+                    if is_primary {
+                        let hard_clipped: usize = record
+                            .cigar()
+                            .iter()
+                            .map(|op| match op {
+                                Cigar::HardClip(n) => *n as usize,
+                                _ => 0,
+                            })
+                            .sum();
+                        let explained_by_clipping = source_mn_ok
+                            && hard_clipped > 0
+                            && aligned_len + hard_clipped == source_len;
 
-                    if let LengthMismatchMode::Error = on_length_mismatch {
-                        bail!(
-                            "Read '{}' has SEQ length {} ({} hard-clipped) but its source \
-                             base-modification tags were made for length {}{} \
-                             (use --on-length-mismatch=skip to drop them instead)",
+                        if let LengthMismatchMode::Error = on_length_mismatch {
+                            bail!(
+                                "Read '{}' has SEQ length {} ({} hard-clipped) but its source \
+                                 base-modification tags were made for length {}{} \
+                                 (use --on-length-mismatch=skip to drop them instead)",
+                                String::from_utf8_lossy(record.qname()),
+                                aligned_len,
+                                hard_clipped,
+                                source_len,
+                                if source_mn_ok { "" } else { " and disagree with its MN tag" }
+                            );
+                        }
+
+                        stats.reads_length_mismatch += 1;
+                        if explained_by_clipping {
+                            stats.reads_length_mismatch_hard_clipped += 1;
+                        }
+                        if stats.reads_length_mismatch <= MAX_LENGTH_MISMATCH_WARNINGS {
+                            log::warn!(
+                                "Dropping base-modification tags for read '{}': SEQ length {} \
+                                 ({} hard-clipped) vs source length {}{}",
+                                String::from_utf8_lossy(record.qname()),
+                                aligned_len,
+                                hard_clipped,
+                                source_len,
+                                if source_mn_ok { "" } else { " (source MN disagrees)" }
+                            );
+                            if stats.reads_length_mismatch == MAX_LENGTH_MISMATCH_WARNINGS {
+                                log::warn!("Further length mismatches are only counted");
+                            }
+                        }
+                    } else {
+                        // Expected for a hard-clipped supplementary (minimap2
+                        // without -Y) or a secondary with SEQ `*`; the primary
+                        // carries the full read. Count it but never abort.
+                        stats.secondary_supplementary_mod_tags_dropped += 1;
+                        log::debug!(
+                            "Dropping base-modification tags for secondary/supplementary \
+                             alignment of '{}': SEQ length {} vs source length {}{}",
                             String::from_utf8_lossy(record.qname()),
                             aligned_len,
-                            hard_clipped,
-                            source_len,
-                            if source_mn_ok { "" } else { " and disagree with its MN tag" }
-                        );
-                    }
-
-                    stats.reads_length_mismatch += 1;
-                    if explained_by_clipping {
-                        stats.reads_length_mismatch_hard_clipped += 1;
-                    }
-                    if stats.reads_length_mismatch <= MAX_LENGTH_MISMATCH_WARNINGS {
-                        log::warn!(
-                            "Dropping base-modification tags for read '{}': SEQ length {} \
-                             ({} hard-clipped) vs source length {}{}",
-                            String::from_utf8_lossy(record.qname()),
-                            aligned_len,
-                            hard_clipped,
                             source_len,
                             if source_mn_ok { "" } else { " (source MN disagrees)" }
                         );
-                        if stats.reads_length_mismatch == MAX_LENGTH_MISMATCH_WARNINGS {
-                            log::warn!("Further length mismatches are only counted");
-                        }
                     }
                     data.tags.retain(|t, _| !MOD_TAGS.contains(t));
                 }
